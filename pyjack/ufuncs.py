@@ -1,13 +1,35 @@
 import numpy
 import pyjack
+import operator
+
+def _sample_axes(x, axis):
+    """Translate component axes, leaving sample axis 0 untouched."""
+    ndim = numpy.ndim(x.mean)
+    if axis is None:
+        # Selects all component axes
+        return tuple(range(1, ndim + 1))
+
+    try:
+        axes = (operator.index(axis),)
+    except TypeError:
+        axes = tuple(axis)
+
+    result = []
+    for a in axes:
+        a = operator.index(a)
+        if not -ndim <= a < ndim:
+            # Normalize negative aces before adding the sample-axis offset
+            raise ValueError(f'[pyjack.ufuncs._sample_axes] Axis {a} is out of range for an observable with {ndim} dimensions')
+        result.append(a % ndim + 1)
+
+    return tuple(result)
 
 def _apply_ufunc(func, x, *args, **kwargs):
+    shape = numpy.shape(x.mean)
     if x.creator == 'create_from_cov':
-        x_sampled = x.sample(1000)
-        new_x = pyjack.observable(description=x.description, label=x.label)
-        new_x.create(x_sampled)
-        return new_x._new(func(new_x.jack_samples, *args, **kwargs))
-    return x._new(func(x.jack_samples, *args, **kwargs))
+        x = x._as_samples(1000)
+    samples = x.jack_samples.reshape((x.N,) + shape)
+    return x._new(func(samples, *args, **kwargs))
 
 def sqrt(x):    return _apply_ufunc(numpy.sqrt,    x)
 def log(x):     return _apply_ufunc(numpy.log,     x)
@@ -32,14 +54,63 @@ def real(x):    return _apply_ufunc(numpy.real,    x)
 def imag(x):    return _apply_ufunc(numpy.imag,    x)
 
 # Recall that _apply_ufunc acts on the jackknife samples, hence the axis of the observable must be shifted by 1
-def sum(x, axis=0):           return _apply_ufunc(numpy.sum, x, axis=axis+1)
-def mean(x, axis=0):          return _apply_ufunc(numpy.mean, x, axis=axis+1)
-def flip(x, axis=0):          return _apply_ufunc(numpy.flip, x, axis=axis+1)
-def roll(x, axis=0, shift=0): return _apply_ufunc(numpy.roll, x, axis=axis+1, shift=shift)
-def squeeze(x, axis=None):    return _apply_ufunc(numpy.squeeze, x, axis=axis+1)
-def concatenate(x, axis=1):   return _apply_ufunc(numpy.concatenate, x, axis=axis+1)
-def transpose(x, axes=None):  return _apply_ufunc(numpy.transpose, x, axes=axes)
-def dot(x, y):                return _apply_ufunc(numpy.dot, x, y)
+def sum(x, axis=0):
+    return _apply_ufunc(numpy.sum, x, axis=_sample_axes(x, axis))
+
+def mean(x, axis=0):
+    return _apply_ufunc(numpy.mean, x, axis=_sample_axes(x, axis))
+
+def flip(x, axis=0):
+    return _apply_ufunc(numpy.flip, x, axis=_sample_axes(x, axis))
+
+def roll(x, axis=0, shift=0):
+    # roll(axis=None) flattens each observable separately
+    if axis is None:
+        def roll_components(samples):
+            flat = samples.reshape(samples.shape[0], -1)
+            return numpy.roll(flat, shift=shift, axis=1).reshape(samples.shape)
+        return _apply_ufunc(roll_components, x)
+    return _apply_ufunc(numpy.roll, x, shift=shift, axis=_sample_axes(x, axis))
+
+def squeeze(x, axis=None):
+    # squeeze() removes singleton component dimensions
+    axes = tuple(i + 1 for i, size in enumerate(numpy.shape(x.mean)) if size == 1) if axis is None else _sample_axes(x, axis)
+    return _apply_ufunc(numpy.squeeze, x, axis=axes)
+
+def transpose(x, axes=None):
+    # transpose() keeps sample axis 0 fixed
+    if axes is None:
+        axes = tuple(reversed(range(numpy.ndim(x.mean))))
+    return _apply_ufunc(numpy.transpose, x, axes=(0,) + _sample_axes(x, axes))
+
+def concatenate(x, axis=1):
+    # retains its existing default; specify axis explicitly when calling it
+    items = tuple(x)
+    if not items:
+        raise ValueError('[pyjack.ufuncs.concatenate] concatenate requires a nonempty sequence of observables')
+    if not all(isinstance(o, pyjack.observable) for o in items):
+        raise TypeError('[pyjack.ufuncs.concatenate] concatenate expects observables')
+
+    first = items[0]
+    arrays = [first._sample_arrays(o)[1] for o in items]
+    if axis is None:
+        arrays = [a.reshape(first.N, -1) for a in arrays]
+        sample_axis = 1
+    else:
+        axes = _sample_axes(first, axis)
+        if len(axes) != 1:
+            raise ValueError('[pyjack.ufuncs.concatenate] concatenate requires a single axis or None')
+        sample_axis = axes[0]
+
+    return first._new(numpy.concatenate(arrays, axis=sample_axis))
+
+def dot(x, y):
+    # evaluates corresponding samples separately because NumPy’s higher-dimensional dot has different contraction rules from matmul
+    a, b = x._sample_arrays(y)
+    values = numpy.stack([numpy.dot(a[i], b[0 if b.shape[0] == 1 else i]) for i in range(x.N)])
+    return x._new(values)
+
+
 
 def increase_statistics(obs, new_data):
     '''
@@ -49,28 +120,20 @@ def increase_statistics(obs, new_data):
     Parameters
     ----------
     new_data : numpy.ndarray
-        The new data to be appended to the existing data.
+        New raw measurements with configurations along axis 0,
+        even if create() originally used a different axis.
 
     Notes
     -----
-    This function preserves the active resampling method of the input observable.
-    In particular:
-
-    - jackknife observables are rebuilt with jackknife
-    - bootstrap observables are rebuilt with bootstrap, reusing the current
-      number of replicas
-
-    Derived observables should generally not use this function directly, because
-    they do not represent primary Monte Carlo time-series data.
+    Returns a new observable built from the combined raw measurements,
+    preserving the original bin size, resampling method, bootstrap
+    replica count and seed. Previously excluded trailing measurements
+    may complete a bin. Requires unchanged primary raw data.
+    The input observable is not modified.
     '''
-    if obs.primary is False:
-        print('[pyjack.increase_statistics]Warning: increase_statistics should only be applied to primary observables')
+    increased_data = obs._appended_raw_data(new_data)
     increased_obs = pyjack.observable(description=obs.description, label=obs.label)
-    increased_data = numpy.append(obs.data, new_data, axis=0)
-    if obs.resampling_method == 'bootstrap':
-        increased_obs.create(increased_data, method='bootstrap', n_resamples=obs.N)
-    else:
-        increased_obs.create(increased_data)
+    increased_obs.create(increased_data, **obs._create_options)
     return increased_obs
 
 # def sum(obs,axis=0):

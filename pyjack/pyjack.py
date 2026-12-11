@@ -2,15 +2,16 @@ import numpy
 import matplotlib.pyplot as plt
 from .utils import pretty_print, save, load
 from statistics import NormalDist
+import warnings
 
-plt.rcParams.update({'font.size': 16})
-plt.rc('text', usetex=True)
-plt.rc('font', family='serif')
+PLOT_STYLE = {'font.size': 16, 'text.usetex': True, 'font.family': 'serif'}
 
 import socket
 from datetime import datetime
 
 class observable:
+    __array_priority__ = 1000
+
     def __init__(self, description=None, label=None):
         '''
         Initialize an observable object with optional description and label.
@@ -50,8 +51,13 @@ class observable:
         
         self.primary = True
         self.creator = None
-        # self.resampling_method = None
+        self.resampling_method = None
         self.data = None
+        self._raw_data = None
+        self._create_options = None
+        self._sampled = {}
+        self._cov_source = None
+        self._cov_indices = None
         self.jack_samples = None
         self.N = None
         # self.shape = None
@@ -85,12 +91,15 @@ class observable:
             Axis containing configurations. It is moved to the front before further
             processing.
         binsize : int, optional
-            Size of the blocks used to bin the data before resampling.
+            Positive integer number of configurations per block. Trailing
+            configurations that do not fill a block are dropped with a warning.
+            At least two complete blocks are required.
         method : {'jackknife', 'bootstrap'}, optional
             Resampling method. The default is `'jackknife'` to preserve backward
             compatibility with existing code.
         n_resamples : int, optional
-            Number of bootstrap replicas when `method='bootstrap'`.
+            Number of bootstrap replicas when `method='bootstrap'`. 
+            Must be an integer >= 2.
         seed : int or None, optional
             Seed for bootstrap resampling. Ignored for jackknife.
 
@@ -115,35 +124,52 @@ class observable:
             The covariance matrix estimated from the active resampling method.
         tau_int : numpy.ndarray
             The integrated autocorrelation time of the observable.
+
+        Notes
+        -----
+        Reinitializes this observable. Results are computed on a temporary
+        observable and adopted only after successful construction.
+        Previous cached synthetic samples and raw-data metadata are replaced.
         '''
-        self.primary = True
-        self.creator = 'create'
-        self.resampling_method = method
+        updated = observable(description=self.description, label=self.label)
+        updated.creation_info = self.creation_info
+        updated.primary = True
+        updated.creator = 'create'
+        updated.resampling_method = method
+        data = numpy.array(data, copy=True)
         if axis != 0:
             data = numpy.moveaxis(data, axis, 0)
         
-        if binsize < 1:
-            raise ValueError('[pyjack.observable.create] binsize must be >= 1')
+        if not isinstance(binsize, (int, numpy.integer)) or binsize < 1:
+            raise ValueError('[pyjack.observable.create] binsize must be a positive integer')
 
         # Binning happens before either jackknife or bootstrap, so the existing
         # jackknife workflow is preserved and the bootstrap path naturally becomes
         # a block bootstrap over the binned configurations.
         N_orig = data.shape[0]
+        n_bins, remainder = divmod(N_orig, binsize)
+        if n_bins < 2:
+            raise ValueError('[pyjack.observable.create] At least two complete bins are required')
+        updated._raw_data = data
+        updated._create_options = dict(binsize=binsize, method=method, n_resamples=n_resamples, seed=seed)
+        if remainder:
+            warnings.warn(f'[pyjack.observable.create] Dropping {remainder} trailing configuration(s) (binsize={binsize}, total={N_orig}).', stacklevel=2)
+            data = data[:n_bins * binsize]
         if binsize > 1:
-            n_bins = int(numpy.ceil(N_orig / binsize))
-            data = numpy.array([numpy.mean(b, axis=0) for b in numpy.array_split(data, n_bins, axis=0)])
+            data = numpy.array([numpy.mean(b, axis=0) for b in numpy.split(data, n_bins, axis=0)])
 
-        self.data = data
-        self.N = data.shape[0]
+        updated.data = data
+        updated.N = data.shape[0]
 
         if method == 'jackknife':
-            self.jack_samples = self.compute_jack_samples(data)
-            self.compute_stats_from_jack_samples(self.jack_samples)
+            updated.jack_samples = updated.compute_jack_samples(data)
+            updated.compute_stats_from_jack_samples(updated.jack_samples)
         elif method == 'bootstrap':
-            self.jack_samples = self.compute_bootstrap_samples(data, n_resamples=n_resamples, seed=seed)
-            self.compute_stats_from_bootstrap_samples(self.jack_samples)
+            updated.jack_samples = updated.compute_bootstrap_samples(data, n_resamples=n_resamples, seed=seed)
+            updated.compute_stats_from_bootstrap_samples(updated.jack_samples)
         else:
             raise ValueError(f"[pyjack.observable.create] Unknown method '{method}'. Use 'jackknife' or 'bootstrap'.")
+        self.__dict__.update(updated.__dict__)
 
     def compute_jack_samples(self, data=None):
         '''
@@ -183,7 +209,7 @@ class observable:
             Input data with shape `(N, ...)`, where `N` is the number of binned
             configurations.
         n_resamples : int, optional
-            Number of bootstrap replicas to generate.
+            Number of bootstrap replicas to generate. Must be an integer >= 2.
         seed : int or None, optional
             Seed used to initialize the bootstrap random number generator.
 
@@ -195,8 +221,8 @@ class observable:
         if data is None:
             data = self.data
 
-        if n_resamples is None or n_resamples < 1:
-            raise ValueError('[pyjack.observable.compute_bootstrap_samples] n_resamples must be >= 1')
+        if isinstance(n_resamples, (bool, numpy.bool_)) or not isinstance(n_resamples, (int, numpy.integer)) or n_resamples < 2:
+            raise ValueError('[pyjack.observable.compute_bootstrap_samples] n_resamples must be an integer >= 2')
 
         rng = numpy.random.default_rng(seed)
         n_cfg = data.shape[0]
@@ -345,6 +371,9 @@ class observable:
         The acceleration is estimated from a jackknife over the underlying binned
         primary data. Therefore BCa is only available when the observable still
         retains primary data.
+
+        The bias correction compares the bootstrap samples with the mean
+        of the retained binned measurements.
         '''
         if getattr(self, 'resampling_method', 'jackknife') != 'bootstrap':
             print('[pyjack.observable.compute_bca_interval] Warning: BCa is defined here only for bootstrap observables. Falling back to normal interval.')
@@ -358,7 +387,7 @@ class observable:
         normal = NormalDist()
 
         samples = self.jack_samples.reshape(self.N, -1)
-        theta_hat = numpy.asarray(self.mean).reshape(-1)
+        theta_hat = numpy.mean(self.data, axis=0).reshape(-1)
 
         # Bias-correction term from the fraction of bootstrap replicas below the
         # observed estimate. Clipping avoids infinities in the inverse normal CDF.
@@ -417,14 +446,29 @@ class observable:
             The covariance matrix of the jackknife samples.
         tau_int : numpy.ndarray
             The integrated autocorrelation time of the observable.
+
+        Notes
+        -----
+        Reinitializes this observable. Results are computed on a temporary
+        observable and adopted only after successful construction.
+        Previous cached synthetic samples and raw-data metadata are replaced.
         '''
-        self.creator = 'create_from_jack_samples'
-        self.resampling_method = 'jackknife'
+
         if jack_samples is None:
             jack_samples = self.jack_samples
-        self.jack_samples = jack_samples
-        self.compute_stats_from_jack_samples(self.jack_samples)
-        self.data = self.data_from_jack()
+        jack_samples = numpy.asarray(jack_samples)
+
+        if jack_samples.ndim == 0 or jack_samples.shape[0] < 2:
+            raise ValueError('[pyjack.observable.create_from_jack_samples] At least two jackknife samples are required')
+
+        updated = observable(description=self.description, label=self.label)
+        updated.creation_info = self.creation_info
+        updated.creator = 'create_from_jack_samples'
+        updated.resampling_method = 'jackknife'
+        updated.compute_stats_from_jack_samples(jack_samples)
+        updated.data = updated.data_from_jack()
+
+        self.__dict__.update(updated.__dict__)
 
     def create_from_bootstrap_samples(self, bootstrap_samples=None):
         '''
@@ -446,14 +490,27 @@ class observable:
         tau_int : numpy.ndarray
             The integrated autocorrelation time estimated from the underlying data
             when available, otherwise `nan`.
+
+        Notes
+        -----
+        Reinitializes this observable. Results are computed on a temporary
+        observable and adopted only after successful construction.
+        Previous cached synthetic samples and raw-data metadata are replaced.
         '''
-        self.creator = 'create_from_bootstrap_samples'
-        self.resampling_method = 'bootstrap'
         if bootstrap_samples is None:
             bootstrap_samples = self.jack_samples
-        self.jack_samples = bootstrap_samples
-        self.data = None
-        self.compute_stats_from_bootstrap_samples(self.jack_samples)
+        bootstrap_samples = numpy.asarray(bootstrap_samples)
+
+        if bootstrap_samples.ndim == 0 or bootstrap_samples.shape[0] < 2:
+            raise ValueError('[pyjack.observable.create_from_bootstrap_samples] At least two bootstrap samples are required')
+
+        updated = observable(description=self.description, label=self.label)
+        updated.creation_info = self.creation_info
+        updated.creator = 'create_from_bootstrap_samples'
+        updated.resampling_method = 'bootstrap'
+        updated.compute_stats_from_bootstrap_samples(bootstrap_samples)
+
+        self.__dict__.update(updated.__dict__)
 
     def create_from_cov(self, mean, cov):
         '''
@@ -474,15 +531,37 @@ class observable:
             Standard deviation extracted from the covariance.
         cov : numpy.ndarray
             Covariance matrix of the observable.
+
+        Notes
+        -----
+        Reinitializes this observable only after all calculations succeed.
+
+        The input arrays are copied. Components extracted by indexing retain
+        the original mean and full covariance matrix. Their automatically
+        generated samples preserve the correlations in that matrix.
+
+        Calling create_from_cov() again changes this observable. Components
+        extracted before that call keep the earlier values.
+
+        Use create_from_cov() rather than modifying mean or cov in place.
         '''
-        self.creator = 'create_from_cov'
-        self.resampling_method = None
-        self.mean = mean
-        self.cov = cov
-        if isinstance(cov, (int,float)):
-            self.err = numpy.sqrt(cov)
-        else:
-            self.err = numpy.sqrt(numpy.diagonal(cov))
+        mean = numpy.array(mean, copy=True)
+        cov_array = numpy.atleast_2d(cov)
+
+        if cov_array.shape != (mean.size, mean.size):
+            raise ValueError('[pyjack.observable.create_from_cov] Covariance dimensions must match the flattened mean')
+
+        err = numpy.sqrt(numpy.diag(cov_array)).reshape(mean.shape)
+
+        updated = observable(description=self.description, label=self.label)
+        updated.creation_info = self.creation_info
+        updated.creator = 'create_from_cov'
+        updated.resampling_method = None
+        updated.mean = mean
+        updated.cov = numpy.array(cov, copy=True)
+        updated.err = err
+
+        self.__dict__.update(updated.__dict__)
 
     def sample(self, N=1000, seed=42, method=None):
         '''
@@ -491,7 +570,7 @@ class observable:
         Parameters
         ----------
         N : int, optional
-            Number of replicas to generate. Default is 1000.
+            Number of replicas to generate. Default is 1000. Must be an integer >= 2.
         seed : int, optional
             Seed used for random generation.
         method : {'jackknife', 'bootstrap'} or None, optional
@@ -503,11 +582,31 @@ class observable:
         observable
             A new observable generated from synthetic replicas consistent with the
             current mean and covariance.
-        '''
-        obs = observable(description=self.description, label=self.label)
-        target_method = method or self.resampling_method or 'jackknife'
 
-        mean = numpy.atleast_1d(self.mean)
+        Notes
+        -----
+        If this observable was obtained by indexing an observable initialized
+        with create_from_cov(), generate all components of the original
+        observable together, then return the requested components.
+
+        For calculations involving several components, call sample() once
+        on the original observable and index the returned result.
+        '''
+        if isinstance(N, (bool, numpy.bool_)) or not isinstance(N, (int, numpy.integer)) or N < 2:
+            raise ValueError('[pyjack.observable.sample] N must be an integer >= 2')
+        
+        target_method = method or self.resampling_method or 'jackknife'
+        source = getattr(self, '_cov_source', None)
+        if source is not None:
+            full = source.sample(N, seed=seed, method=target_method)
+            selected = self._select_cov_samples(full)
+            selected.description = self.description
+            selected.label = self.label
+            return selected
+
+        obs = observable(description=self.description, label=self.label)
+
+        mean = numpy.asarray(self.mean)
         shape = mean.shape
         flat_mean = mean.ravel()
         dim = flat_mean.shape[0]
@@ -522,7 +621,7 @@ class observable:
         if target_method == 'jackknife':
             fluctuations = rng.multivariate_normal(
                 mean=numpy.zeros(dim),
-                cov=cov * (N - 1),
+                cov=cov * N,
                 size=N
             )
             fluctuations -= fluctuations.mean(axis=0)
@@ -540,7 +639,68 @@ class observable:
         else:
             raise ValueError(f"[pyjack.observable.sample] Unknown method '{target_method}'. Use 'jackknife' or 'bootstrap'.")
         return obs
+
+    def _covariance_source(self):
+        """
+        Retain the full mean, covariance and cached samples when components
+        are extracted by indexing.
+
+        For example, p[0] and p[1] must retain p's full covariance matrix
+        and use samples generated together for both components.
+        """
+        source = getattr(self, '_cov_source', None)
+        if source is None:
+            source = object.__new__(observable)
+            source.__dict__ = self.__dict__.copy()
+            source._cov_source = None
+            source._cov_indices = None
+            self._cov_source = source
+            self._cov_indices = None
+        return source
+
+    def _select_cov_samples(self, sampled):
+        """
+        Extract the requested components from samples of the original observable.
+
+        Preserve the row order so corresponding samples of different
+        components remain paired.
+        """
+        indices = getattr(self, '_cov_indices', None)
+        if indices is None:
+            return sampled
+        values = sampled.jack_samples.reshape(sampled.N, -1)[:, indices]
+        selected = sampled._new(values.reshape((sampled.N,) + numpy.shape(self.mean)))
+        selected.description = self.description
+        selected.label = self.label
+        return selected
     
+    def _as_samples(self, N, method='jackknife'):
+        """
+        Return N cached jackknife or bootstrap samples.
+
+        For a vector p initialized with create_from_cov(), p[0] and p[1]
+        select columns from the same samples generated for p. This retains
+        the covariance supplied when p was created.
+
+        To specify correlations between quantities, supply them together
+        in one create_from_cov() call with their full covariance matrix.
+        """
+        source = getattr(self, '_cov_source', None)
+        if source is not None:
+            return self._select_cov_samples(source._as_samples(N, method))
+        cache = getattr(self, '_sampled', None)
+        if not isinstance(cache, dict):
+            legacy = cache
+            cache = {}
+            if legacy is not None:
+                cache[(legacy.N, legacy.resampling_method)] = legacy
+            self._sampled = cache
+        key = (N, method)
+        if key not in cache:
+            cache[key] = self.sample(N, seed=None, method=method)
+        return cache[key]
+
+
     def data_from_jack(self):
         '''
         Reconstruct original data from jackknife samples.
@@ -635,13 +795,17 @@ class observable:
         return self.tau_int
 
     def plot_autocorrelation(self, which_obs=[0]):
-        N = self.N
         if self.data is None:
             if getattr(self, 'resampling_method', 'jackknife')  == 'bootstrap':
                 raise ValueError('[pyjack.observable.plot_autocorrelation] Bootstrap-derived observables do not retain reconstructible time-series data.')
             self.data = self.data_from_jack()
+        N = self.data.shape[0]
         data = self.data.reshape(N,-1)
         
+        with plt.rc_context(PLOT_STYLE):
+            self._plot_autocorrelation(data, N, which_obs)
+
+    def _plot_autocorrelation(self, data, N, which_obs):
         plt.figure(figsize=(10,5))
 
         for idx,iobs in enumerate(which_obs):
@@ -656,7 +820,7 @@ class observable:
                 gamma_t = diffs_i @ diffs_i_plus_t / ( N - t )
                 gammas.append(gamma_t)
                 # tauint += gamma_t / gamma0
-            plt.plot(gammas, color=f'C{idx}', label=rf'Obs {iobs}, $\tau_{{\mathrm{{int}}}} = {self.tau_int[iobs]:.2f}$')
+            plt.plot(gammas, color=f'C{idx}', label=rf'Obs {iobs}, $\tau_{{\mathrm{{int}}}} = {numpy.ravel(self.tau_int)[iobs]:.2f}$')
 
         plt.legend()
         plt.xlabel(r'$t$')
@@ -665,6 +829,30 @@ class observable:
         plt.draw()
         plt.show()
 
+    @property
+    def n_resamples(self):
+        """Number of stored resampling replicas, or None if unavailable."""
+        if self.creator == 'create_from_cov' or self.jack_samples is None:
+            return None
+        return self.jack_samples.shape[0]
+
+    @property
+    def n_bins(self):
+        """Number of resampled bins, or None if unavailable."""
+        if self.creator == 'create' and self.data is not None:
+            return self.data.shape[0]
+        if getattr(self, 'resampling_method', None) == 'jackknife':
+            return self.n_resamples
+        return None
+
+    @property
+    def n_configs(self):
+        """Number of retained raw configurations, or None if unavailable."""
+        options = getattr(self, '_create_options', None)
+        if self.creator != 'create' or options is None or self.n_bins is None:
+            return None
+        return self.n_bins * options['binsize']
+    
     @property
     def shape(self):
         try:
@@ -680,6 +868,12 @@ class observable:
     
     def load(filename):
         return load(filename)
+
+    def _appended_raw_data(self, new_data):
+        raw_data = getattr(self, '_raw_data', None)
+        if not self.primary or self.creator != 'create' or raw_data is None:
+            raise ValueError('[pyjack.observable._appended_raw_data] Unchanged primary raw data are required')
+        return numpy.concatenate((raw_data, numpy.asarray(new_data)), axis=0)
     
     def increase_statistics(self, new_data):
         '''
@@ -689,19 +883,18 @@ class observable:
         Parameters
         ----------
         new_data : numpy.ndarray
-            The new data to be appended to the existing data.
+            New raw measurements with configurations along axis 0,
+            even if create() originally used a different axis.
 
         Notes
         -----
-        This method recomputes the jackknife samples and the statistical properties of the observable.
+        Rebuilds this observable in place from the combined raw measurements,
+        preserving the original bin size, resampling method, bootstrap
+        replica count and seed. Previously excluded trailing measurements
+        may complete a bin. Requires unchanged primary raw data.
         '''
-        if self.primary is False:
-            print('[observable.increase_statistics] Warning: increase_statistics should only be applied to primary observables')
-        increased_data = numpy.append(self.data, new_data, axis=0)
-        if getattr(self, 'resampling_method', 'jackknife') == 'bootstrap':
-            self.create(increased_data, method='bootstrap', n_resamples=self.N)
-        else:
-            self.create(increased_data)
+        increased_data = self._appended_raw_data(new_data)
+        self.create(increased_data, **self._create_options)
 
     def __repr__(self):
         if self.mean is not None and self.err is not None:
@@ -724,148 +917,136 @@ class observable:
         new_obs.primary = False
         return new_obs
 
+    def _sample_arrays(self, other):
+        """Separate sampled observables from deterministic NumPy operands."""
+        if self.jack_samples is None or self.creator == 'create_from_cov':
+            raise TypeError('[pyjack.observable._sample_arrays] The left operand must contain jackknife or bootstrap samples')
+
+        a = self.jack_samples
+        if isinstance(other, observable):
+            shape = numpy.shape(other.mean)
+            if other.creator == 'create_from_cov':
+                other = other._as_samples(self.N, self.resampling_method)
+
+            if (self.N != other.N or self.resampling_method != other.resampling_method):
+                raise ValueError('[pyjack.observable._sample_arrays] Observables must have matching sample counts and resampling methods')
+            b = other.jack_samples.reshape((self.N,) + shape)
+        else:
+            b = numpy.asarray(other)[None, ...]
+
+        return a, b
+
+    @staticmethod
+    def _broadcast_samples(a, b):
+        """Insert missing component dimensions after the sample dimension."""
+        ndim = max(a.ndim, b.ndim)
+        a = a.reshape((a.shape[0],) + (1,) * (ndim - a.ndim) + a.shape[1:])
+        b = b.reshape((b.shape[0],) + (1,) * (ndim - b.ndim) + b.shape[1:])
+        return a, b
+
+    def _elementwise(self, other, operation, reverse=False):
+        a, b = self._broadcast_samples(*self._sample_arrays(other))
+        values = operation(b, a) if reverse else operation(a, b)
+        return self._new(values)
+
+    
     # Arithmetic operations
     def __add__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples + other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples + other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples + other
-        return self._new(new_jack_samples)
+        return self._elementwise(other, numpy.add)
 
-    def __radd__(self, other): return self + other
+    def __radd__(self, other): 
+        return self + other
 
     def __sub__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples - other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples - other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples - other
-        return self._new(new_jack_samples)
+        return self._elementwise(other, numpy.subtract)
 
-    def __rsub__(self, other): return self._new(other - self.jack_samples)
+    def __rsub__(self, other): 
+        return self._elementwise(other, numpy.subtract, reverse=True)
 
     def __mul__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples * other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples * other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples * other
-        return self._new(new_jack_samples)
+        return self._elementwise(other, numpy.multiply)
 
-    def __rmul__(self, other): return self * other
+    def __rmul__(self, other): 
+        return self * other
 
     def __truediv__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples / other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples / other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples / other
-        return self._new(new_jack_samples)
+        return self._elementwise(other, numpy.true_divide)
 
-    def __rtruediv__(self, other): return self._new(other / self.jack_samples)
+    def __rtruediv__(self, other): 
+        return self._elementwise(other, numpy.true_divide, reverse=True)
 
     def __pow__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples ** other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples ** other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples ** other
-        return self._new(new_jack_samples)
+        return self._elementwise(other, numpy.power)
+
+    def _matmul(self, other, reverse=False):
+        a, b = self._sample_arrays(other)
+        if reverse:
+            a, b = b, a
+        
+        if a.ndim < 2 or b.ndim < 2:
+            raise ValueError('[pyjack.observable._matmul] Matrix multiplication requires vector or matrix operands')
+
+        a_vector = a.ndim == 2
+        b_vector = b.ndim == 2
+        if a_vector:
+            a = a[..., None, :]
+        if b_vector:
+            b = b[..., :, None]
+
+        a, b = self._broadcast_samples(a, b)
+        values = numpy.matmul(a, b)
+
+        if a_vector:
+            values = numpy.squeeze(values, axis=-2)
+        if b_vector:
+            values = numpy.squeeze(values, axis=-1)
+
+        return self._new(values)
 
     def __matmul__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = self.jack_samples @ other_sampled.jack_samples
-            else:
-                new_jack_samples = self.jack_samples @ other.jack_samples
-        else:
-            new_jack_samples = self.jack_samples @ other
-        return self._new(new_jack_samples)
+        return self._matmul(other)
 
     def __rmatmul__(self, other):
-        if isinstance(other, observable):
-            if other.creator == 'create_from_cov':
-                other_sampled = other.sample(self.N)
-                new_jack_samples = other_sampled.jack_samples @ self.jack_samples
-            else:
-                new_jack_samples = other.jack_samples @ self.jack_samples
-        else:
-            new_jack_samples = other @ self.jack_samples
-        return self._new(new_jack_samples)
+        return self._matmul(other, reverse=True)
 
     def __getitem__(self,key):
         if self.jack_samples is not None:
             if not isinstance(key, tuple):
                 key = (key,)
-            new_jack_samples = numpy.array(self.jack_samples)[(slice(None),)+key]
+            idx = numpy.arange(numpy.size(self.mean)).reshape(self.shape)[key]
+            new_jack_samples = self.jack_samples.reshape(self.N, -1)[:, idx]
             new_obs = observable(description=self.description, label=self.label)
             if getattr(self, 'resampling_method', 'jackknife') == 'bootstrap':
                 new_obs.create_from_bootstrap_samples(new_jack_samples)
             else:
                 new_obs.create_from_jack_samples(new_jack_samples)
         else:
+            idx = numpy.arange(numpy.size(self.mean)).reshape(numpy.shape(self.mean))[key].ravel()
             mean = numpy.array(self.mean)[key]
-            cov = numpy.array(self.cov)[key,key]
+            cov = numpy.atleast_2d(self.cov)[numpy.ix_(idx, idx)]
+            if numpy.ndim(mean) == 0:
+                cov = float(cov[0, 0])
             new_obs = observable(description=self.description, label=self.label)
             new_obs.create_from_cov(mean,cov)
+
+            source = self._covariance_source()
+            parent_indices = getattr(self, '_cov_indices', None)
+            new_obs._cov_source = source
+            new_obs._cov_indices = idx if parent_indices is None else parent_indices[idx]
         new_obs.primary = False
         return new_obs
     
     def __setitem__(self, key, value):
-        if not isinstance(key, tuple):
-            key = (key,)
+        a, b = self._sample_arrays(value)
+        samples = numpy.array(a, dtype=numpy.result_type(a.dtype, b.dtype), copy=True)
 
-        # convert key to flat indices
-        idx = numpy.arange(self.mean.size).reshape(self.mean.shape)[key].ravel() # .ravel equivalent to .reshape(-1), although more flexible
-        not_idx = numpy.setdiff1d(numpy.arange(self.mean.size), idx)
+        for i in range(self.N):
+            row = samples[i:i+1].reshape(self.shape)
+            row[key] = b[0 if b.shape[0] == 1 else i]
 
-        if isinstance(value, observable):
-            # update jackknife samples (when available), means, errors and covariance
-
-            try:
-                self.jack_samples[(slice(None),) + key] = value.jack_samples
-                if getattr(self, 'resampling_method', 'jackknife') == 'bootstrap':
-                    self.compute_stats_from_bootstrap_samples(self.jack_samples)
-                else:
-                    self.compute_stats_from_jack_samples(self.jack_samples)
-            except:
-                self.jack_samples[(slice(None),) + key] = value.mean[None, ...]
-                self.mean[key] = value.mean
-                self.err[key] = value.err
-                self.cov[numpy.ix_(idx, idx)] = value.cov
-                self.cov[numpy.ix_(idx, not_idx)] = 0.0
-                self.cov[numpy.ix_(not_idx, idx)] = 0.0
-                return self
-
-        elif isinstance(value, (numpy.ndarray, float, int)):
-            self.jack_samples[(slice(None),)+key][:][key] = value[None, ...]
-            self.mean[key] = value
-            self.cov[numpy.ix_(idx, idx)] = 0.0
-            self.cov[numpy.ix_(idx, not_idx)] = 0.0
-            self.cov[numpy.ix_(not_idx, idx)] = 0.0
-            self.err[key] = 0.0
-
-        else:
-            raise TypeError(f'[pyojack.observable.__setitem__] Type {type(value)} not supported.')
-
-        
+        updated = self._new(samples)
+        updated.creation_info = self.creation_info
+        self.__dict__.update(updated.__dict__)
 
     
 '''

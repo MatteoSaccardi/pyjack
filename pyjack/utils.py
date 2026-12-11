@@ -3,10 +3,7 @@ import matplotlib.pyplot as plt
 import pickle
 import timeit
 import os
-
-plt.rcParams.update({'font.size': 16})
-plt.rc('text', usetex=True)
-plt.rc('font', family='serif')
+import gzip
 
 def pretty_print(x, dx, further_digits=1):
     '''
@@ -46,12 +43,13 @@ def save(filename: str, data):
     Parameters
     ----------
     filename : str
-        The filename to save the dictionary to (should end in .pkl).
+        Output path. A .gz suffix enables gzip compression.
     data : dict
         The dictionary to save.
     '''
     t0 = timeit.default_timer()
-    with open(filename, 'wb') as f:
+    opener = gzip.open if str(filename).endswith('.gz') else open
+    with opener(filename, 'wb') as f:
         pickle.dump(data, f)
     t1 = timeit.default_timer()
     
@@ -69,7 +67,7 @@ def load(filename: str):
     Parameters
     ----------
     filename : str
-        The pickle file to load from.
+        Input pickle file. Gzip compression is detected from the file header.
 
     Returns
     -------
@@ -81,6 +79,9 @@ def load(filename: str):
 
     t0 = timeit.default_timer()
     with open(filename, 'rb') as f:
+        compressed = f.read(2) == b'\x1f\x8b'
+    opener = gzip.open if compressed else open
+    with opener(filename, 'rb') as f:
         obj = pickle.load(f)
     t1 = timeit.default_timer()
 

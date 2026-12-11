@@ -1,5 +1,10 @@
 # pyjack
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/_static/pyjack-logo-dark.svg">
+  <img src="docs/_static/pyjack-logo.svg" alt="pyjack" width="280">
+</picture>
+
 `pyjack` is a lightweight Python package for handling observables with resampling-based error propagation. It defaults to jackknife and also supports bootstrap analysis for the same observable workflow.
 
 ## Features
@@ -11,6 +16,23 @@
 - Confidence intervals with `normal`, `percentile`, and `bca` methods
 - Plotting autocorrelation
 - Perform fits, see [this paper](https://arxiv.org/pdf/2209.14188)
+
+## Documentation
+
+The [Sphinx documentation sources](docs/index.rst) include a quickstart, a user guide and an API reference generated from the current docstrings.
+
+To build the HTML documentation locally, use Python 3.11 or newer in your development environment and run from the repository root:
+
+```bash
+python -m pip install -e . -r docs/requirements.txt
+python -m sphinx -W --keep-going -b html docs docs/_build/html
+```
+
+Then open `docs/_build/html/index.html`. To check the executable examples:
+
+```bash
+python -m sphinx -W --keep-going -b doctest docs docs/_build/doctest
+```
 
 ## Installation
 ```bash
@@ -63,12 +85,8 @@ initial_guess = [3,0]
 W = 'diag'
 fit1 = pyjack.jackfit(fitfunc,W,initial_guess)
 fit1.fit(numpy.arange(obs.data.shape[1]),obs,max_iter=1000,tol=1e-8,num_samples=10000)
-# [jackfit.fit] Fit did converge: [LevenbergMarquardt.minimize] Convergence with tolerance 1e-08 reached after 2 iterations. Exiting successfully
-# [jackfit.fit] chi2obs = 2.4941482973456255
-# [jackfit.fit] chi2exp = 7.8693896829803505 +- 1.1128997617269722
-# [jackfit.fit] p-value = 0.9614 +- 0.0019264929632660877
+print(fit1.result.success, fit1.result.message)
 print(fit1.params)
-# pyjack(4.001(17), 0.0009(33), description=Best parameters of fit)
 fit1.plot()
 
 ```

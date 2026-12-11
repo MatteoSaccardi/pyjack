@@ -8,17 +8,61 @@ from typing import Union
 
 from .utils import plt_errorbar_fill_color
 
-plt.rcParams.update({'font.size': 16})
-plt.rc('text', usetex=True)
-plt.rc('font', family='serif')
+def _as_real_array(values, name):
+    try:
+        values = numpy.asarray(values)
+        if numpy.iscomplexobj(values):
+            raise ValueError
+        values = numpy.asarray(values, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'[pyjack.jackfit] {name} must contain real numbers.') from error
+    if not numpy.all(numpy.isfinite(values)):
+        raise ValueError(f'[pyjack.jackfit] {name} must contain only finite values.')
+    return values
+
+
+def _validate_psd_matrix(values, name, size):
+    values = _as_real_array(values, name)
+    if values.shape != (size, size):
+        raise ValueError(f'[pyjack.jackfit] {name} must have shape ({size}, {size}).')
+
+    diagonal = numpy.diag(values)
+    if numpy.any(diagonal < 0):
+        raise ValueError(f'[pyjack.jackfit] {name} must be positive semidefinite.')
+
+    zero = diagonal == 0
+    if numpy.any(values[zero, :] != 0) or numpy.any(values[:, zero] != 0):
+        raise ValueError(f'[pyjack.jackfit] {name} has a zero diagonal with nonzero off-diagonal entries.')
+
+    scale = numpy.sqrt(numpy.where(zero, 1.0, diagonal))
+    normalized = values / scale[:, None] / scale[None, :]
+    tolerance = size * numpy.finfo(float).eps * max(1.0, numpy.max(numpy.abs(normalized)))
+
+    if numpy.max(numpy.abs(normalized - normalized.T)) > tolerance:
+        raise ValueError(f'[pyjack.jackfit] {name} must be symmetric.')
+
+    eigenvalues = numpy.linalg.eigvalsh((normalized + normalized.T) / 2)
+    if eigenvalues[0] < -tolerance * max(1.0, numpy.max(numpy.abs(eigenvalues))):
+        raise ValueError(f'[pyjack.jackfit] {name} must be positive semidefinite.')
+
+    return (values + values.T) / 2
 
 def svd_sqrt(A):
     U,S,V = numpy.linalg.svd(A)
     return (V.conj().T * numpy.sqrt(S)) @ U.conj().T
 
 def svd_inv(A):
+    A = numpy.asarray(A)
+    if A.ndim != 2 or A.shape[0] != A.shape[1] or A.size == 0 or not numpy.all(numpy.isfinite(A)):
+        raise ValueError('[pyjack.jackfit.svd_inv] Expected a finite, nonempty square matrix.')
     U,S,V = numpy.linalg.svd(A)
-    return (V.conj().T * (1.0/S)) @ U.conj().T
+    if S[-1] <= S[0] * max(A.shape) * numpy.finfo(S.dtype).eps:
+        print('[pyjack.jackfit.svd_inv] Matrix is numerically singular; an ordinary inverse is not defined reliably.')
+    with numpy.errstate(divide='ignore', over='ignore', invalid='ignore'):
+        inverse = (V.conj().T * (1.0 / S)) @ U.conj().T
+    if not numpy.all(numpy.isfinite(inverse)):
+        raise ValueError('[pyjack.jackfit.svd_inv] Cannot represent a finite ordinary inverse.')
+    return inverse
 
 class LevenbergMarquardt:
     '''
@@ -36,38 +80,78 @@ class LevenbergMarquardt:
         - W2: Weighting matrix (e.g. inverse of covariance matrix or its diagonal).
         - initial_guess: Initial parameter estimates.
         - max_iter: Maximum number of iterations (default: 1000).
-        - tol: Convergence tolerance (default: 1e-8).
+        - tol: Dimensionless tolerance on the absolute cosines between the
+            weighted residual and weighted Jacobian columns (default: 1e-8).
+            Residuals at estimated floating point precision also count as convergence.
         '''
         self.success: bool = 0
         self.message: str = ''
         self.x: Union[numpy.ndarray, None] = None
-        self.initial_guess: numpy.ndarray = numpy.array(initial_guess, dtype=float)
+        self.initial_guess: numpy.ndarray = _as_real_array(initial_guess, 'initial_guess')
         self.minimize(x, y, model, jacobian, W2, initial_guess, max_iter, tol)
-    def minimize(self, x: numpy.ndarray, y: numpy.ndarray, model: callable, jacobian: callable, W2: numpy.ndarray, initial_guess: numpy.ndarray, max_iter: int = 1000, tol: float = 1e-8):
-        message = f'[LevenbergMarquardt.minimize] Maximum number of iterations reached, namely {max_iter}, with tolerance {tol}. Exiting without convergence'
+
+    def minimize(self, x: numpy.ndarray, y: numpy.ndarray, model: callable, jacobian: callable, W2: numpy.ndarray, 
+                 initial_guess: numpy.ndarray, max_iter: int = 1000, tol: float = 1e-8):
+        if isinstance(max_iter, (bool, numpy.bool_)) or not isinstance(max_iter, (int, numpy.integer)) or max_iter < 1:
+            raise ValueError(f'[pyjack.jackfit.LevenbergMarquardt.minimize] max_iter must be an integer >= 1.')
+        tol = _as_real_array(tol, 'tol')
+        if tol.ndim != 0 or tol <= 0:
+            raise ValueError('[pyjack.jackfit.LevenbergMarquardt.minimize] tol must be a finite positive real number.')
+        
+        message = f'[pyjack.jackfit.LevenbergMarquardt.minimize] Maximum number of iterations reached, namely {max_iter}, with tolerance {tol}. Exiting without convergence'
         success = 0
-        params = numpy.array(initial_guess, dtype=float)
+        params = _as_real_array(initial_guess, 'initial_guess').copy()
         lambda_ = 1e-3 # Initial damping factor
+        eps = numpy.finfo(float).eps
         for i in range(max_iter):
-            residuals = y - model(x, *params)
-            J = numpy.array(jacobian(x, *params)).T
+            prediction = numpy.broadcast_to(_as_real_array(model(x, *params), 'model values'), y.shape)
+            residuals = y - prediction
+            J = _as_real_array(jacobian(x, *params), 'Jacobian').T
+            if J.shape != (len(y), len(params)):
+                raise ValueError(f'[pyjack.jackfit.LevenbergMarquardt.minimize] Jacobian has an incompatible shape.')
             H = J.T @ W2 @ J
-            A = H + lambda_ * numpy.eye(len(params))#numpy.diag(numpy.diag(H))
-            Ainv = svd_inv(A)
             b = J.T @ W2 @ residuals
-            delta_p = Ainv @ b #numpy.linalg.solve(A, b)
+            chi2_current = float(residuals @ W2 @ residuals)
+            if not numpy.all(numpy.isfinite(H)) or not numpy.all(numpy.isfinite(b)) or not numpy.isfinite(chi2_current):
+                raise ValueError('[pyjack.jackfit.LevenbergMarquardt.minimize] Nonfinite weighted residuals or normal equations.')
+
+            scale = numpy.sqrt(numpy.maximum(numpy.diag(H), 0.0))
+            scale = numpy.where(scale > 0, scale, 1.0)
+            roundoff = eps * (numpy.abs(y) + numpy.abs(prediction) + numpy.abs(J) @ numpy.abs(params))
+            if chi2_current <= 0 or numpy.all(numpy.abs(residuals) <= roundoff):
+                success = True
+            elif numpy.max(numpy.abs(b / scale)) <= tol * numpy.sqrt(chi2_current):
+                success = True
+            if success:
+                message = f'[pyjack.jackfit.LevenbergMarquardt.minimize] Convergence reached after {i} iterations.'
+                break
+
+            A = H / scale[:, None] / scale[None, :] + lambda_ * numpy.eye(len(params))
+
+            try:
+                delta_p = numpy.linalg.solve(A, b/scale) / scale
+            except numpy.linalg.LinAlgError:
+                lambda_ *= 10
+                continue
+
             new_params = params + delta_p
+            with numpy.errstate(over='ignore', invalid='ignore', divide='ignore'):
+                trial = numpy.asarray(model(x, *new_params))
+                chi2_new = numpy.inf
+                if not numpy.iscomplexobj(trial) and numpy.all(numpy.isfinite(trial)):
+                    new_residuals = y - trial
+                    chi2_new = float(new_residuals @ W2 @ new_residuals)
+            
             # Check if improvement is significant
-            new_residuals = y - model(x, *new_params)
-            if numpy.linalg.norm(new_residuals) < numpy.linalg.norm(residuals):
+            if chi2_new < chi2_current:
                 params = new_params
                 lambda_ /= 10 # Reduce damping
             else:
                 lambda_ *= 10 # Increase damping
-            if numpy.linalg.norm(delta_p) < tol:
-                message = f'[LevenbergMarquardt.minimize] Convergence with tolerance {tol} reached after {i} iterations. Exiting successfully'
-                success = 1
+            if not numpy.isfinite(lambda_):
+                message = f'[pyjack.jackfit.LevenbergMarquardt.minimize] Damping overflowed without convergence.'
                 break
+
         self.success = success
         self.message = message
         self.x = params
@@ -202,21 +286,17 @@ class jackfit:
         '''
         self.expr_model = expr_model
         self.W2 = W2
-        self.initial_guess = numpy.array(initial_guess, dtype=float)
+        self._weight_mode = W2 if isinstance(W2, str) else None
+        self.initial_guess = _as_real_array(initial_guess, 'initial_guess')
         independent_params = sorted([s for s in sympy.sympify(expr_model).free_symbols if 'params' in s.name], key=lambda s: s.name)
         if len(initial_guess) != len(independent_params):
-            raise ValueError('[jackfit.fit] The model you use must be defined in terms of an expression containing parameters in the form of params#, e.g. params0 * exp(-params1*x), in the same number as the length of the initial_guess for fit parameters!')
+            raise ValueError('[pyjack.jackfit.__init__] The model you use must be defined in terms of an expression containing parameters in the form of params#, e.g. params0 * exp(-params1*x), in the same number as the length of the initial_guess for fit parameters!')
+
         sym_model, self.model, jacobian = expr_to_func(expr_model)
         def array_jacobian(x,*params):
-            try:
-                x = float(x)
-            except:
-                x = numpy.array(x)
-            jac_list = jacobian(x, *params)
-            for ij,j in enumerate(jac_list):
-                if isinstance(j,(float,int)) and not isinstance(x,(float,int)):
-                    jac_list[ij] = numpy.array( [j] * x.shape[0] )
-            return jac_list
+            x = numpy.asarray(x)
+            return [numpy.broadcast_to(j, x.shape) for j in jacobian(x, *params)]
+
         self.jacobian = array_jacobian
         # self.pyobs_model = expr_to_pyobs(expr_model)
         self.params = None
@@ -255,8 +335,13 @@ class jackfit:
         # to compute W (1-P) W, we do not need W = sqrt(W2) -> avoid it
         # W2 has shape (T,T), J has shape (Npars,T)
         H = J @ W2 @ J.T # shape (Npars,Npars) # Eq. (A.2)
-        self.constH = H[0,0] # work with O(1) numbers
-        self.Hinv = svd_inv(H/self.constH)
+        scale = numpy.sqrt(numpy.diag(H)) # to work with O(1) numbers
+        if not numpy.all(numpy.isfinite(scale)) or numpy.any(scale <= 0):
+            raise ValueError('[pyjack.jackfit.compute_proj] Every fitted parameter must have a nonzero weighted derivative.')
+
+        self.constH = H[0, 0]
+        self.Hinv = svd_inv(H / scale[:, None] / scale[None, :])
+        self.Hinv = ((self.Hinv + self.Hinv.T) / 2) / scale[:, None] / scale[None, :] * self.constH
         # EVERY TIME THERE IS Hinv, MULTIPLY BY 1/self.constH BACK
         # e.g. by absorbing it in W or W2
         W2J = W2 @ J.T
@@ -268,31 +353,30 @@ class jackfit:
         # i.e. P WJ = WJ, P^2 = P, tr(P) = Npars
         check = numpy.linalg.norm(self.P@WJ-WJ) / numpy.linalg.norm(WJ)
         if check > 1e-8:
-            print(f'[jackfit.compute_proj] PWJ=WJ does not hold: ||PWJ-WJ|| / ||WJ||={check}')
+            print(f'[pyjack.jackfit.compute_proj] PWJ=WJ does not hold: ||PWJ-WJ|| / ||WJ||={check}')
         check = numpy.linalg.norm(self.P@self.P-self.P) / numpy.linalg.norm(self.P)
         if check > 1e-8:
-            print(f'[jackfit.compute_proj] P^2=P does not hold: ||PP-P|| / ||P||={check}')
+            print(f'[pyjack.jackfit.compute_proj] P^2=P does not hold: ||PP-P|| / ||P||={check}')
         if numpy.fabs(numpy.sum(numpy.diag(self.P))-WJ.shape[1]) > 1e-8:
-            print(f'[jackfit.compute_proj] tr[P] = {numpy.sum(numpy.diag(self.P))} != Npars = {WJ.shape[1]}')
+            print(f'[pyjack.jackfit.compute_proj] tr[P] = {numpy.sum(numpy.diag(self.P))} != Npars = {WJ.shape[1]}')
         
     def compute_chi2exp(self, cov=None, W2=None, J=None):
         # Eq. (2.13)
         if cov is None:
             cov = self.cov
-        if W2 is None:
-            if (J is not None) or (J is None and self.W1PW is not None):
-                self.compute_proj(W2,J)
-        else:
-            self.compute_proj(W2,J)
+        if W2 is not None or J is not None or getattr(self, 'W1PW', None) is None:
+            self.compute_proj(W2, J)
         W1PW = self.W1PW # W @ (numpy.eye(W.shape[0]) - self.P) @ W
         chi2exp = numpy.sum(numpy.diag(cov @ W1PW))
-        try:
-            # ncnfg = self.obs.delta[list(self.obs.delta.keys())[0]].ncnfg() # pyobs
-            ncnfg = self.obs.N
-        except:
-            ncnfg = 1
+
+        # Existing independent-bin approximation (W = 0).
+        obs = getattr(self, 'obs', None)
+        n_bins = getattr(obs, 'n_bins', None)
+        err_chi2exp = numpy.nan
+        if n_bins is not None:
+            err_chi2exp = numpy.sqrt(2.0 / n_bins) * chi2exp
         # err_chi2exp = numpy.sqrt( 2 * (2*self.errinfo[self.tag].W+1) / ncnfg ) * chi2exp # Eq. (3.11) # pyobs
-        err_chi2exp = numpy.sqrt( 2 * (2*0+1) / ncnfg ) * chi2exp
+        # err_chi2exp = numpy.sqrt( 2 * (2*0+1) / ncnfg ) * chi2exp
         return chi2exp, err_chi2exp
     
     def compute_chi2expMB(self, W2=None, J=None):
@@ -311,11 +395,8 @@ class jackfit:
         # cov and W have shape (T,T), J has shape (Npars,T)
         if cov is None:
             cov = self.cov
-        if W2 is None:
-            if (J is not None) or (J is None and self.W1PW is not None):
-                self.compute_proj(W2,J)
-        else:
-            self.compute_proj(W2,J)
+        if W2 is not None or J is not None or getattr(self, 'W1PW', None) is None:
+            self.compute_proj(W2, J)
         if J is None:
             J = self.J
         if W2 is None:
@@ -338,23 +419,31 @@ class jackfit:
         '''
         if chi2obs is None:
             chi2obs = self.chi2obs
+        if isinstance(num_samples, (bool, numpy.bool_)) or not isinstance(num_samples, (int, numpy.integer)) or num_samples < 2:
+            raise ValueError('[pyjack.jackfit.compute_pvalue] num_samples must be an integer >= 2.')
+        chi2obs = _as_real_array(chi2obs, 'chi2obs')
+        if chi2obs.ndim != 0:
+            raise ValueError('[pyjack.jackfit.compute_pvalue] chi2obs must be a scalar.')
         if cov is None:
             cov = self.cov
-        if W2 is None:
-            if (J is not None) or (J is None and self.W1PW is not None):
-                self.compute_proj(W2,J)
-        else:
-            self.compute_proj(W2,J)
+        if W2 is not None or J is not None or getattr(self, 'W1PW', None) is None:
+            self.compute_proj(W2, J)
         # Compute nu from Eq. (2.17)
         #W1PW = W @ (numpy.eye(W.shape[0])-self.P) @ W
         #sqrt_cov = svd_sqrt(self.cov)
         #nu = sqrt_cov @ W1PW @ sqrt_cov
         # As we only want to compute the eigenvalues of nu, it suffices to compute those of
-        lambdas = numpy.linalg.eigvalsh(cov @ self.W1PW)
+        lambdas = numpy.linalg.eigvals(cov @ self.W1PW)
+        scale = numpy.max(numpy.abs(lambdas))
+        if scale == 0:
+            scale = 1.0
+        lambdas = scale * numpy.real_if_close(lambdas / scale)
+        if numpy.iscomplexobj(lambdas):
+            raise ValueError('[pyjack.jackfit.compute_pvalue] Spectrum is not real within numerical tolerance.')
         lambdas = lambdas[lambdas > 0]
         N_nu = len(lambdas)
         if N_nu == 0:
-            return 0, 0
+            return float(chi2obs <= 0), 0.0
         z = numpy.random.randn(num_samples,N_nu)
         # Rather than
         sum_lambda_z2 = (z**2) @ lambdas # numpy.sum(lambdas*z**2,axis=1)
@@ -376,9 +465,8 @@ class jackfit:
             The independent variable values.
         obs : pyjack observable
             A `pyjack` observable containing the measured data. 
-            The function extracts:
-            - `obs.error()` for uncertainties on the measurements.
-            - `obs.covariance_matrix()` for the covariance matrix.
+            The fit uses `obs.mean` and `obs.covariance_matrix()`, unless
+            explicit `mean` and `cov` arguments are supplied.
             The current fitting interface expects a one-dimensional observable,
             i.e. `obs.mean` should be a vector aligned with `x`. For
             multidimensional observables, select or reshape the component you
@@ -386,11 +474,15 @@ class jackfit:
         max_iter : int = 1000
             Maximum number of iterations for Levenberg-Marquardt minimizer.
         tol : float = 1e-8
-            Tolerance for Levenberg-Marquardt minimizer.
+            Dimensionless tolerance on the absolute cosines between the
+            weighted residual and weighted Jacobian columns.
+            Residuals at estimated floating point precision also count as convergence.
         num_samples : int = 10000
-            Number of samples to estimate the p-value.
-        cov : array-like
-            If provided, takes precedence over `obs.covariance_matrix(errinfo=errinfo)[0]` to define the covariance matrix.
+            Number of Monte Carlo samples used to estimate the p-value.
+            Must be an integer >= 2.
+        cov : array-like, optional
+            Covariance matrix of the fitted measurements.
+            Overrides `obs.covariance_matrix()` when provided.
         mean : array-like
             If provided, takes precedence over `obs.mean`to define the average vector.
         Notes:
@@ -399,55 +491,70 @@ class jackfit:
         - The function converts the model expression into a numerical function and its Jacobian using `expr_to_func()`.
         - The chi-squared minimization is performed using the LevenbergMarquardt class.
         '''
-        self.x = x
-        self.obs = obs
-        self.max_iter = max_iter
-        self.tol = tol
-        if mean is not None:
-            y = mean
-        else:
-            y = obs.mean
-        self.mean = y
-        if cov is not None:
-            self.cov = cov
-        else:
-            cov = obs.covariance_matrix()
-            self.cov = cov
-        if self.W2 == 'diag':
-            self.W2 = 1 / numpy.diag(cov)
-        elif self.W2 == 'full':
-            self.W2 = svd_inv(cov)
-        if len(self.W2.shape) == 1:
-            self.W2 = numpy.diag(self.W2)
+        for name in ('params', 'best_params', 'cov_params', 'result', 'J', 'P', 'W1PW', 'Hinv', 'constH', 'chi2obs', 'chi2exp', 'pvalue'):
+            setattr(self, name, None)
+
+        x = _as_real_array(x, 'x')
+        y = _as_real_array(obs.mean if mean is None else mean, 'mean')
+        if x.ndim != 1 or y.ndim != 1 or x.size == 0 or x.shape != y.shape:
+            raise ValueError('[pyjack.jackfit.fit] x and mean must be nonempty one-dimensional arrays with equal lengths.')
+
+        self.initial_guess = _as_real_array(self.initial_guess, 'initial_guess')
+        if self.initial_guess.ndim != 1 or self.initial_guess.size == 0 or self.initial_guess.size > y.size:
+            raise ValueError('[pyjack.jackfit.fit] initial_guess must be a nonempty vector with no more parameters than data points.')
+
+        cov = _validate_psd_matrix(obs.covariance_matrix() if cov is None else cov, 'cov', len(y))
+        self.x, self.mean, self.cov = x, y, cov
+        self.obs, self.max_iter, self.tol = obs, max_iter, tol
+
+        mode = getattr(self, '_weight_mode', None)
+        if mode in ('diag', 'full'):
+            sd = numpy.sqrt(numpy.diag(cov))
+            if numpy.any(sd == 0):
+                raise ValueError('[pyjack.jackfit.fit] Automatic weights require strictly positive data variances.')
+
+            if mode == 'diag':
+                self.W2 = numpy.diag(1 / sd**2)
+            else:
+                inverse = svd_inv(cov / sd[:, None] / sd[None, :])
+                self.W2 = ((inverse + inverse.T) / 2) / sd[:, None] / sd[None, :]
+
+        elif isinstance(self.W2, str):
+            raise ValueError("[pyjack.jackfit.fit] W2 must be 'diag', 'full', or an explicit vector or matrix.")
+
+        weights = _as_real_array(self.W2, 'W2')
+        if weights.ndim == 1:
+            weights = numpy.diag(weights)
+        self.W2 = _validate_psd_matrix(weights, 'W2', len(y))
         self.W = svd_sqrt(self.W2)
         #result = scipy.optimize.minimize(chi2, initial_guess, args=(x, y, model, W))
         #result = scipy.optimize.least_squares(chi2_residuals, initial_guess, args=(x, y, model, W),jac=lambda params, *args: numpy.array(jacobian(args[0], *params)).T, method='lm')
         result = LevenbergMarquardt(x, y, self.model, self.jacobian, self.W2, self.initial_guess, self.max_iter, self.tol)
         self.result = result
         if not result.success:
-            print('[jackfit.fit] Fit did not converge: ' + result.message)
+            print('[pyjack.jackfit.fit] Fit did not converge: ' + result.message)
         else:
-            print('[jackfit.fit] Fit did converge: ' + result.message)
+            print('[pyjack.jackfit.fit] Fit did converge: ' + result.message)
         self.best_params = result.x
         self.J = numpy.array(self.jacobian(x, *self.best_params))
         # Compute expected chi^2, covariance matrix of parameters and p-value
         self.chi2obs = self.chi2(self.best_params,x,y)
-        self.compute_proj(self.W2,self.J)
-        self.chi2exp = self.compute_chi2exp(self.cov,self.W2,self.J)
-        self.cov_params = self.compute_cov_params(self.cov,self.W2,self.J)
-        self.pvalue = self.compute_pvalue(self.chi2obs,self.cov,self.W2,self.J,num_samples)
+        self.compute_proj()
+        self.chi2exp = self.compute_chi2exp()
+        self.cov_params = self.compute_cov_params()
+        self.pvalue = self.compute_pvalue(num_samples=num_samples)
         self.params = observable(description='Best parameters of fit')
         self.params.create_from_cov(self.best_params,self.cov_params)
-        print(f'[jackfit.fit] chi2obs = {self.chi2obs}')
-        print(f'[jackfit.fit] chi2exp = {self.chi2exp[0]} +- {self.chi2exp[1]}')
-        print(f'[jackfit.fit] p-value = {self.pvalue[0]} +- {self.pvalue[1]}')
+        print(f'[pyjack.jackfit.fit] chi2obs = {self.chi2obs}')
+        print(f'[pyjack.jackfit.fit] chi2exp = {self.chi2exp[0]} +- {self.chi2exp[1]}')
+        print(f'[pyjack.jackfit.fit] p-value = {self.pvalue[0]} +- {self.pvalue[1]}')
     
     def extrapolate(self, x, plot=False, cov=False, log=False):
         '''
         Extrapolate the fitted model function using the fitted parameters.
         '''
         if self.params is None:
-            raise ValueError('[jackfit.extrapolate] Fit has not been performed yet.')
+            raise ValueError('[pyjack.jackfit.extrapolate] Fit has not been performed yet.')
         x = numpy.array(x)
         #return self.pyobs_model(x,self.params) does not correctly propagate errors on estimated parameters
         mean_extr = self.model(x, *self.best_params)

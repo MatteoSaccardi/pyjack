@@ -1,3 +1,30 @@
 TODO
 
-- complex variables?
+[ ] Replace duplicated autocorrelation calculations with one FFT implementation.
+
+[ ] Add Gamma-method error analysis, first for primary observables,
+    then for derived quantities and fitted parameters.
+
+[ ] Review UWerrTexp.py and add an exponential-tail correction using
+    a supplied autocorrelation time. Assess fitting that time separately.
+
+[ ] Add jackknife fits by refitting each leave-one-bin-out sample.
+
+[ ] Preserve correlations between fitted parameters and their input data.
+    Provide linear propagation as a cheaper alternative to refitting.
+
+[ ] Support independent ensembles identified by ensemble names.
+    Add configuration indices; handle multiple simulation chains separately.
+
+[ ] Allow external uncertainties to be named and report their contributions.
+
+[ ] Let related bootstrap observables reuse the same resampled configurations.
+
+[ ] Separate original-data central estimates from resample averages,
+    including after arithmetic and nonlinear transformations.
+
+[ ] Expose joint real/imaginary uncertainties and complete support
+    for complex observables.
+
+[ ] Report storage used by each observable and design an optional
+    compact saving format that preserves correlations.

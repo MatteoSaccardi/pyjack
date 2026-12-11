@@ -1,0 +1,43 @@
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: #243746;
+}
+
+div.body {
+    line-height: 1.65;
+}
+
+div.body h1, div.body h2, div.body h3,
+div.sphinxsidebar h3, div.sphinxsidebar h4 {
+    font-family: inherit;
+    color: #163d45;
+}
+
+a, div.sphinxsidebar a {
+    color: #167d80;
+}
+
+div.sphinxsidebar img.logo {
+    width: 205px;
+    max-width: 100%;
+    height: auto;
+}
+
+div.highlight {
+    border: 1px solid #e2eae8;
+    border-radius: 6px;
+}
+
+div.highlight pre {
+    background: #f6f9f8;
+}
+
+code.literal {
+    background: #f0f5f4;
+    border-radius: 3px;
+}
+
+div.admonition {
+    background: #edf6f4;
+    border-left: 3px solid #167d80;
+}
