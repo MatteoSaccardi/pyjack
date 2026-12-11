@@ -19,7 +19,7 @@
 
 ## Documentation
 
-The [Sphinx documentation sources](docs/index.rst) include a quickstart, a user guide and an API reference generated from the current docstrings.
+[Read the HTML documentation](https://matteosaccardi.github.io/pyjack/) for the quickstart, user guide and API reference generated from the current docstrings.
 
 To build the HTML documentation locally, use Python 3.11 or newer in your development environment and run from the repository root:
 

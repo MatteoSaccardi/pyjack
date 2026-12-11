@@ -42,3 +42,19 @@ On systems with Make, the corresponding commands are ``make -C docs html``
 and ``make -C docs doctest``. Both commands treat documentation warnings as
 build failures. Generated output belongs in ``docs/_build`` and is not
 intended to be committed.
+
+Publish the HTML site
+---------------------
+
+The repository includes a ``Documentation`` GitHub Actions workflow that
+checks the examples, builds the HTML and publishes it to GitHub Pages
+after pushes to ``main`` in ``MatteoSaccardi/pyjack``.
+
+Enable it once in the repository's **Settings > Pages > Build and
+deployment**, selecting **GitHub Actions** as the source. Then push the
+workflow and documentation changes to ``main``.
+
+After the first successful deployment, the site is available at
+`matteosaccardi.github.io/pyjack/ <https://matteosaccardi.github.io/pyjack/>`_.
+The generated HTML is uploaded by the workflow; it remains excluded from
+Git commits.
